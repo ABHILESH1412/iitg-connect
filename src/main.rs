@@ -309,12 +309,15 @@ struct Portal {
 
 impl Portal {
     fn new() -> Self {
-        let agent = ureq::AgentBuilder::new()
+        let builder = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
             .redirects(0)
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")
-            .build();
-        Portal { agent, base: portal() }
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0");
+        // Windows: look the portal up through the network's own DNS, so VPNs like Cloudflare
+        // WARP don't send us to its public address inside their tunnel (see os::resolve_portal).
+        #[cfg(windows)]
+        let builder = builder.resolver(os::resolve_portal);
+        Portal { agent: builder.build(), base: portal() }
     }
 
     /// Returns (status, Location header, body).
@@ -581,6 +584,14 @@ mod tests {
             find_keepalive(body).unwrap(),
             "https://agnigarh.iitg.ac.in:1442/keepalive?0f0e0d0c0b0a0908"
         );
+    }
+
+    /// On campus only (`cargo test -- --ignored`), ideally with Cloudflare WARP on.
+    #[test]
+    #[ignore]
+    fn reaches_real_portal() {
+        let (status, _, page) = Portal::new().get(&format!("{PORTAL_URL}/login?1")).unwrap();
+        assert!(status == 200 && hidden_input(&page, "magic").is_some(), "HTTP {status}: {}", snippet(&page));
     }
 
     #[test]
