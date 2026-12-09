@@ -78,3 +78,7 @@ iitg-stop
 ./install.sh      # 🪟 Windows: powershell -ExecutionPolicy Bypass -File install.ps1
 iitg-connect
 ```
+
+## 🩺 Troubleshooting
+
+Not connecting? Run `iitg-status`: it shows the last thing that happened and where the log file is. The log records every failed login or refresh with the reason.
