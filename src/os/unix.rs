@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -101,10 +102,24 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 
 /// [year, month, day, hour, minute, second] in local time.
 pub fn local_time(secs: u64) -> [i64; 6] {
-    let t = secs as libc::time_t;
+    let t = secs as _;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
     [tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64, tm.tm_hour as i64, tm.tm_min as i64, tm.tm_sec as i64]
+}
+
+/// The DNS servers handed out by the network. WARP points /etc/resolv.conf at itself, but
+/// systemd-resolved and NetworkManager keep the originals; loopback ones are skipped later.
+pub fn network_dns_servers() -> Vec<Ipv4Addr> {
+    ["/run/systemd/resolve/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf", "/etc/resolv.conf"]
+        .iter()
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .flat_map(|conf| nameservers(&conf))
+        .collect()
+}
+
+fn nameservers(resolv_conf: &str) -> Vec<Ipv4Addr> {
+    resolv_conf.lines().filter_map(|l| l.trim().strip_prefix("nameserver")?.trim().parse().ok()).collect()
 }
 
 // ---------------------------------------------------------------- keyring
@@ -164,3 +179,14 @@ mod keyring {
 }
 
 pub use keyring::{KEYRING, keyring_load, keyring_store};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_nameservers() {
+        let conf = "# comment\nnameserver 192.168.0.1\nnameserver fe80::1%wlan0\nsearch lan\nnameserver\t10.0.0.1\n";
+        assert_eq!(nameservers(conf), [Ipv4Addr::new(192, 168, 0, 1), Ipv4Addr::new(10, 0, 0, 1)]);
+    }
+}

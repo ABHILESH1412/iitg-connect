@@ -1,12 +1,17 @@
 name: CI
 
+# Every push is tested on Linux, macOS and Windows. Pushing a version tag (v0.2.0) also
+# publishes the ready-made programs that install.sh and install.ps1 download.
 on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    name: ${{ matrix.os }}
+    name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -14,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -22,15 +27,102 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test (unit + end-to-end against a mock portal)
         run: cargo test
-      - name: Install script (Linux / macOS)
+
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux: musl, so the program is fully static and runs on every distribution.
+        # Windows: static C runtime, so no Visual C++ Redistributable is needed.
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: macos-x86_64, os: macos-latest, target: x86_64-apple-darwin }
+          - { name: macos-aarch64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, rustflags: -C target-feature=+crt-static }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir dist
+          cp target/${{ matrix.target }}/release/iitg-connect${{ matrix.ext }} dist/iitg-connect-${{ matrix.name }}${{ matrix.ext }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iitg-connect-${{ matrix.name }}
+          path: dist/*
+
+  # Runs the installers the way people do, but against the programs just built.
+  install:
+    name: Install (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      IITG_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install, then update (Linux / macOS)
         if: runner.os != 'Windows'
         run: |
-          BIN_DIR="$RUNNER_TEMP/bin" ./install.sh
-          "$RUNNER_TEMP/bin/iitg-status" | grep "Not running"
-      - name: Install script (Windows)
+          cp install.sh dist/
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory dist &
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused -o /dev/null "$IITG_URL/install.sh"
+          for run in install update; do
+            echo "== $run"
+            curl -fsSL "$IITG_URL/install.sh" | sh
+            ~/.local/bin/iitg-status | grep "Not running"
+          done
+      - name: Install, then update (Windows PowerShell)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
-          $env:BIN_DIR = "$env:RUNNER_TEMP\bin"
-          ./install.ps1
-          if (-not ((& "$env:RUNNER_TEMP\bin\iitg-status.cmd") -match 'Not running')) { exit 1 }
+          Copy-Item install.ps1 dist
+          Start-Process python '-m http.server 8000 --bind 127.0.0.1 --directory dist'
+          Start-Sleep 5
+          foreach ($run in 'install', 'update') {
+            irm "$env:IITG_URL/install.ps1" | iex
+            if (-not ((iitg-status) -match 'Not running')) { exit 1 }
+          }
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build, install]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "iitg-connect $GITHUB_REF_NAME" --generate-notes --verify-tag

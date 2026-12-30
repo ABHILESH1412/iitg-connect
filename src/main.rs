@@ -13,11 +13,12 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg_attr(unix, path = "os/unix.rs")]
 #[cfg_attr(windows, path = "os/windows.rs")]
 mod os;
+mod dns;
 
 const PORTAL_URL: &str = "https://agnigarh.iitg.ac.in:1442";
 const DEFAULT_INTERVAL_MIN: u64 = 10;
@@ -43,6 +44,10 @@ fn main() {
         "update" => update(),
         "status" => status(),
         "__daemon" => daemon(),
+        "version" | "-V" | "--version" => {
+            println!("iitg-connect {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "help" | "-h" | "--help" => {
             print!("{}", HELP);
             Ok(())
@@ -197,29 +202,26 @@ fn daemon() -> Result<()> {
     let portal = Portal::new();
     let every = interval();
     let mut failures = 0u32;
-    let mut next = SystemTime::now();
+    let mut wait = if session.is_some() { every } else { Duration::ZERO };
 
     log(&format!("started (pid {}), refreshing every {} min", process::id(), every.as_secs() / 60));
-    if session.is_some() {
-        next += every;
-    }
 
     loop {
-        // Sleep in short steps against the wall clock: monotonic sleeps don't advance
-        // while the laptop is suspended, so we'd otherwise wake up late after a resume.
-        while let Ok(left) = next.duration_since(SystemTime::now()) {
-            thread::sleep(left.min(Duration::from_secs(20)));
-        }
+        sleep_for(wait);
 
         if let Some(url) = &session {
             match portal.keepalive(url) {
                 Ok(()) => {
+                    if failures > 0 {
+                        log("portal reachable again, session refreshed");
+                    }
                     failures = 0;
                     write_state(session.as_deref(), "session refreshed");
-                    next = SystemTime::now() + every;
+                    wait = every;
                     continue;
                 }
-                Err(e) => log(&format!("keepalive failed ({e}), logging in again")),
+                Err(e) if failures == 0 => log(&format!("keepalive failed ({e}), logging in again")),
+                Err(_) => {}
             }
         }
 
@@ -229,7 +231,7 @@ fn daemon() -> Result<()> {
                 failures = 0;
                 session = Some(url);
                 write_state(session.as_deref(), "logged in");
-                next = SystemTime::now() + every;
+                wait = every;
             }
             Err(LoginError::BadCredentials) => {
                 log("portal rejected the username/password; stopping. Run iitg-update.");
@@ -244,11 +246,27 @@ fn daemon() -> Result<()> {
                     log(&format!("login failed ({e}), retrying (attempt {failures})"));
                 }
                 write_state(session.as_deref(), &format!("login failed: {e}"));
-                let delay = Duration::from_secs(15 << failures.min(5)).min(MAX_RETRY_DELAY);
-                next = SystemTime::now() + delay;
+                wait = Duration::from_secs(15 << failures.min(5)).min(MAX_RETRY_DELAY);
             }
         }
     }
+}
+
+/// Sleeps in short steps until `total` has really passed, whatever happens to the clocks.
+fn sleep_for(total: Duration) {
+    let mut left = total;
+    while !left.is_zero() {
+        let (mono, wall) = (Instant::now(), SystemTime::now());
+        thread::sleep(left.min(Duration::from_secs(20)));
+        left = left.saturating_sub(time_passed(mono.elapsed(), wall, SystemTime::now()));
+    }
+}
+
+/// Neither clock can be trusted alone: the monotonic one stops while the laptop is suspended,
+/// and the wall clock gets set, often right after we log in and the time finally syncs. If it
+/// is set back by hours, a deadline on it is hours late and the session expires.
+fn time_passed(mono: Duration, wall_before: SystemTime, wall_after: SystemTime) -> Duration {
+    wall_after.duration_since(wall_before).map_or(mono, |wall| wall.max(mono))
 }
 
 fn portal() -> String {
@@ -309,15 +327,13 @@ struct Portal {
 
 impl Portal {
     fn new() -> Self {
-        let builder = ureq::AgentBuilder::new()
+        let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
             .redirects(0)
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0");
-        // Windows: look the portal up through the network's own DNS, so VPNs like Cloudflare
-        // WARP don't send us to its public address inside their tunnel (see os::resolve_portal).
-        #[cfg(windows)]
-        let builder = builder.resolver(os::resolve_portal);
-        Portal { agent: builder.build(), base: portal() }
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")
+            .resolver(dns::resolve_portal)
+            .build();
+        Portal { agent, base: portal() }
     }
 
     /// Returns (status, Location header, body).
@@ -372,7 +388,11 @@ impl Portal {
 fn read_response(result: Result<ureq::Response, ureq::Error>) -> Result<(u16, Option<String>, String)> {
     let resp = match result {
         Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
-        Err(ureq::Error::Transport(e)) => return Err(format!("cannot reach portal: {e}")),
+        Err(ureq::Error::Transport(e)) => {
+            // Without the URL: it contains the session id, and this ends up in the log.
+            let url = e.url().map(|u| format!("{u}: ")).unwrap_or_default();
+            return Err(format!("cannot reach portal: {}", e.to_string().replacen(&url, "", 1)));
+        }
     };
     let status = resp.status();
     let location = resp.header("location").map(str::to_string);
@@ -592,6 +612,15 @@ mod tests {
     fn reaches_real_portal() {
         let (status, _, page) = Portal::new().get(&format!("{PORTAL_URL}/login?1")).unwrap();
         assert!(status == 200 && hidden_input(&page, "magic").is_some(), "HTTP {status}: {}", snippet(&page));
+    }
+
+    #[test]
+    fn measures_time_despite_clock_changes() {
+        let (step, now) = (Duration::from_secs(20), SystemTime::now());
+        let hours = Duration::from_secs(5 * 3600);
+        assert_eq!(time_passed(step, now, now + step), step, "normal");
+        assert_eq!(time_passed(step, now + hours, now + step), step, "clock set back");
+        assert_eq!(time_passed(step, now, now + hours), hours, "suspended");
     }
 
     #[test]

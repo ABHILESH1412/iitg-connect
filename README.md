@@ -4,33 +4,18 @@ Stay logged in to the IIT Guwahati internet without keeping a browser tab open. 
 
 ## 📥 Install
 
-### 1️⃣ Install Rust
+Nothing else is needed: no Rust, no libraries. Just be online while installing (log in through the browser one last time 😉).
 
-Get it from **[rustup.rs](https://rustup.rs)** (one-time setup).
-
-> 🪟 On Windows, accept the installer's offer to install the Visual Studio C++ Build Tools.
->
-> 🐧 On Ubuntu/Debian, also run `sudo apt install libsecret-tools` so your password can go in the keyring.
-
-### 2️⃣ Download this repo
+🐧 **Linux** / 🍎 **macOS**: paste this in a terminal
 
 ```bash
-git clone https://github.com/ABHILESH1412/iitg-connect.git
-cd iitg-connect
+curl -fsSL https://raw.githubusercontent.com/ABHILESH1412/iitg-connect/main/install.sh | sh
 ```
 
-### 3️⃣ Run the installer
-
-🐧 **Linux** / 🍎 **macOS**
-
-```bash
-./install.sh
-```
-
-🪟 **Windows** (PowerShell)
+🪟 **Windows**: paste this in PowerShell
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://raw.githubusercontent.com/ABHILESH1412/iitg-connect/main/install.ps1 | iex
 ```
 
 ✅ Done! Open a new terminal and the commands below are ready to use.
@@ -50,7 +35,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 iitg-connect
 ```
 
-It asks for your IITG username and password **once** and saves them securely in your system's password store (🐧 GNOME Keyring / KWallet, 🍎 Keychain, 🪟 Credential Manager). After that, just type `iitg-connect` and you're online. You can close the terminal; it keeps running. 🎉
+It asks for your IITG username and password **once** and saves them securely in your system's password store (🐧 GNOME Keyring / KWallet, 🍎 Keychain, 🪟 Credential Manager); on a Linux system without one, in a file only you can read. After that, just type `iitg-connect` and you're online. You can close the terminal; it keeps running. 🎉
 
 ### 🔁 Changed your password?
 
@@ -72,12 +57,7 @@ $env:IITG_INTERVAL=15; iitg-connect     # 🪟
 
 ## 🔄 Updating
 
-```bash
-git pull
-iitg-stop
-./install.sh      # 🪟 Windows: powershell -ExecutionPolicy Bypass -File install.ps1
-iitg-connect
-```
+Run the install command again. If iitg-connect is running, it restarts by itself.
 
 ## 🩺 Troubleshooting
 
